@@ -17,7 +17,13 @@ const BASE_URL = "https://api.commandcode.ai/provider/v1"
 // lanca `UnsupportedPackageError` e a sessao "trava" sem responder — mesmo
 // sintoma de usar `type: "native"`, que aponta para um provider nativo
 // inexistente chamado "commandcode".
-const AISDK_PACKAGE = "aisdk:@ai-sdk/openai-compatible"
+// Versao FIXADA na linha do @ai-sdk/provider v3 (3.0.x) — mesmo major que o
+// opencode 2.0.5 usa para montar o prompt. Sem o pin, o opencode instala @latest
+// (provider v4), cujo conversor nao reconhece a parte de imagem/arquivo do prompt
+// v3 e a serializa como `null` -> o gateway responde "Invalid input" em qualquer
+// chat com anexo. Texto nao muda de formato, por isso so o anexo quebrava.
+// Reavaliar quando o opencode subir o major do @ai-sdk/provider.
+const AISDK_PACKAGE = "aisdk:@ai-sdk/openai-compatible@2.0.75"
 const REFRESH_MS = 5 * 60 * 1000
 const REQUEST_TIMEOUT_MS = 15_000
 // Menor que o da API: catalogo remoto e enriquecimento, nao pode segurar o

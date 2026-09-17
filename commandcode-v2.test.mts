@@ -108,7 +108,7 @@ describe("applyProviderCatalog", () => {
       id: "commandcode",
       name: "Command Code",
       activation: "auto",
-      package: "aisdk:@ai-sdk/openai-compatible",
+      package: "aisdk:@ai-sdk/openai-compatible@2.0.75",
       settings,
       headers: {},
       body: {},
@@ -129,7 +129,7 @@ describe("applyProviderCatalog", () => {
     })
     expect(models.get("gpt-5.4")).toMatchObject({
       name: "GPT 5.4",
-      package: "aisdk:@ai-sdk/openai-compatible",
+      package: "aisdk:@ai-sdk/openai-compatible@2.0.75",
       settings,
       limit: { context: 200_000, output: 32_000 },
       // "aceite de arquivos" + "imagens": gpt-5.4 tem visao no snapshot.
