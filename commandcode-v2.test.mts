@@ -1,8 +1,57 @@
 import { describe, expect, test } from "bun:test"
-import type { CatalogDraft, PluginContext } from "@opencode-ai/plugin/v2/promise"
+import type { Model, Provider } from "@opencode/plugin"
+import type { ProviderDomain, ProviderEditor } from "@opencode/plugin/promise/provider"
 
-import { applyCatalog, fetchModels, setupCommandCode } from "./commandcode-v2.ts"
+import { applyProviderCatalog, fetchModels, setupCommandCode } from "./commandcode-v2.ts"
 import type { RefreshScheduler } from "./commandcode-v2.ts"
+
+// Editor de provider fake (API OpenCode 2.0.5): captura cada `add({ info, models })`.
+type Added = { info: Provider.Info; models: readonly Model.Info[] }
+function capture() {
+  const added: Added[] = []
+  const editor = { add: (input: Added) => added.push(input) } as unknown as ProviderEditor
+  const modelsOf = () => new Map((added[0]?.models ?? []).map((m) => [String(m.id), m as unknown as Record<string, any>]))
+  return { editor, added, modelsOf }
+}
+
+// Validacao estrutural do contrato 2.0.5. Nao usamos Schema.is porque o
+// @opencode/schema traz a sua propria copia de `effect`: um Schema.is importado
+// do `effect` da raiz valida contra outra instancia e da falso-negativo.
+const ACTIVATIONS = ["auto", "enabled", "disabled"]
+const STATUSES = ["alpha", "beta", "deprecated", "active"]
+function isValidProviderInfo(info: any): boolean {
+  return (
+    typeof info?.id === "string" &&
+    typeof info?.name === "string" &&
+    ACTIVATIONS.includes(info?.activation) &&
+    typeof info?.package === "string"
+  )
+}
+function isValidModelInfo(m: any): boolean {
+  return (
+    typeof m?.id === "string" &&
+    typeof m?.modelID === "string" &&
+    typeof m?.providerID === "string" &&
+    typeof m?.name === "string" &&
+    typeof m?.capabilities?.tools === "boolean" &&
+    Array.isArray(m?.capabilities?.input) &&
+    Array.isArray(m?.capabilities?.output) &&
+    Array.isArray(m?.variants) &&
+    typeof m?.time?.released === "number" &&
+    Array.isArray(m?.cost) &&
+    m.cost.every(
+      (c: any) =>
+        typeof c?.input === "number" &&
+        typeof c?.output === "number" &&
+        typeof c?.cache?.read === "number" &&
+        typeof c?.cache?.write === "number",
+    ) &&
+    STATUSES.includes(m?.status) &&
+    typeof m?.enabled === "boolean" &&
+    typeof m?.limit?.context === "number" &&
+    typeof m?.limit?.output === "number"
+  )
+}
 
 describe("fetchModels", () => {
   test("returns models from an authenticated Command Code response", async () => {
@@ -33,34 +82,11 @@ describe("fetchModels", () => {
   })
 })
 
-describe("applyCatalog", () => {
+describe("applyProviderCatalog", () => {
   test("registers the native provider and model metadata", () => {
-    const providers = new Map<string, Record<string, unknown>>()
-    const models = new Map<string, Record<string, unknown>>()
-    const catalog = {
-      provider: {
-        list: () => [],
-        get: () => undefined,
-        update: (id: string, update: (provider: Record<string, unknown>) => void) => {
-          const provider = { id }
-          update(provider)
-          providers.set(id, provider)
-        },
-        remove: () => { },
-      },
-      model: {
-        get: () => undefined,
-        update: (_providerID: string, id: string, update: (model: Record<string, unknown>) => void) => {
-          const model = { id }
-          update(model)
-          models.set(id, model)
-        },
-        remove: () => { },
-        default: { get: () => undefined, set: () => { } },
-      },
-    } as unknown as CatalogDraft
+    const { editor, added, modelsOf } = capture()
 
-    applyCatalog(catalog, "test-key", [
+    applyProviderCatalog(editor, "test-key", [
       { id: "gpt-5.4", name: "GPT 5.4", context_length: 200_000 },
       { id: "moonshotai/Kimi-K3" },
       { id: "plain-model" },
@@ -69,6 +95,26 @@ describe("applyCatalog", () => {
       { id: "Qwen/Qwen3.8-Flash", context_length: 1_000_000 },
     ])
 
+    // Um unico provider "commandcode" com todos os modelos, no contrato 2.0.5.
+    expect(added).toHaveLength(1)
+    expect(isValidProviderInfo(added[0].info)).toBe(true)
+    expect(added[0].models.every(isValidModelInfo)).toBe(true)
+
+    const settings = {
+      baseURL: "https://api.commandcode.ai/provider/v1",
+      apiKey: "test-key",
+    }
+    expect(added[0].info).toMatchObject({
+      id: "commandcode",
+      name: "Command Code",
+      activation: "auto",
+      package: "aisdk:@ai-sdk/openai-compatible",
+      settings,
+      headers: {},
+      body: {},
+    })
+
+    const models = modelsOf()
     expect(models.get("z-ai/glm-5.3-flash")).toMatchObject({
       capabilities: { tools: true, input: ["text", "image"], output: ["text"] },
       limit: { context: 1_048_576 },
@@ -81,29 +127,10 @@ describe("applyCatalog", () => {
       capabilities: { tools: true, input: ["text", "image"], output: ["text"] },
       cost: [{ input: 0.16, output: 0.47, cache: { read: 0.016, write: 0 } }],
     })
-    const settings = {
-      baseURL: "https://api.commandcode.ai/provider/v1",
-      apiKey: "test-key",
-    }
-    expect(providers.get("commandcode")).toEqual({
-      id: "commandcode",
-      name: "Command Code",
-      // top-level: lido pelo ModelResolver do opencode2
-      package: "aisdk:@ai-sdk/openai-compatible",
-      settings,
-      // nested: shape tipado
-      api: { type: "aisdk", package: "aisdk:@ai-sdk/openai-compatible", settings },
-      request: { headers: {}, body: {} },
-    })
     expect(models.get("gpt-5.4")).toMatchObject({
       name: "GPT 5.4",
       package: "aisdk:@ai-sdk/openai-compatible",
       settings,
-      api: {
-        type: "aisdk",
-        package: "aisdk:@ai-sdk/openai-compatible",
-        settings,
-      },
       limit: { context: 200_000, output: 32_000 },
       // "aceite de arquivos" + "imagens": gpt-5.4 tem visao no snapshot.
       capabilities: { tools: true, input: ["text", "image"], output: ["text"] },
@@ -143,17 +170,17 @@ describe("applyCatalog", () => {
   })
 })
 
-test("fetches before registering Command Code in every catalog context", async () => {
+test("fetches before registering Command Code in every provider context", async () => {
   const events: string[] = []
   const context = () => ({
-    catalog: {
+    provider: {
       transform: async () => {
         events.push("transform")
         return { dispose: async () => { } }
       },
       reload: async () => { },
     },
-  }) as unknown as PluginContext
+  }) as unknown as { readonly provider: Pick<ProviderDomain, "transform" | "reload"> }
   const fetcher = async () => {
     events.push("fetch")
     return Response.json({ data: [{ id: "gpt-5.4", context_length: 200_000 }] })
@@ -164,6 +191,28 @@ test("fetches before registering Command Code in every catalog context", async (
   await setupCommandCode(context(), "test-key", fetcher, schedule)
 
   expect(events).toEqual(["fetch", "transform", "fetch", "transform"])
+})
+
+test("registers Command Code with an OpenCode 2.0.5 provider context", async () => {
+  const { editor, added } = capture()
+  const context = {
+    provider: {
+      transform: async (callback: (editor: ProviderEditor) => void) => {
+        callback(editor)
+        return { dispose: async () => { } }
+      },
+      reload: async () => { },
+    },
+  } as unknown as { readonly provider: Pick<ProviderDomain, "transform" | "reload"> }
+  const fetcher = async () =>
+    Response.json({ data: [{ id: "gpt-5.4", context_length: 200_000 }] })
+  const schedule = (() => { }) as RefreshScheduler
+
+  await setupCommandCode(context, "test-key", fetcher, schedule)
+
+  expect(added).toHaveLength(1)
+  expect(isValidProviderInfo(added[0].info)).toBe(true)
+  expect(added[0].models.every(isValidModelInfo)).toBe(true)
 })
 
 // Fonte: catalogo xL do CLI oficial command-code@1.49.1 (05/09/2026).
@@ -186,19 +235,10 @@ test.each([
   ["meituan/LongCat-2.0:free", []],
   ["claude-haiku-4-5-20251001", []],
 ] as Array<[string, string[]]>)("publishes official reasoning variants for %s", (id, efforts) => {
-  const models: Array<{ variants: unknown }> = []
-  const catalog = {
-    provider: { update: () => {} },
-    model: {
-      update: (_providerID: string, _id: string, update: (model: Record<string, unknown>) => void) => {
-        const model: Record<string, unknown> = { id }
-        update(model)
-        models.push(model as { variants: unknown })
-      },
-    },
-  } as unknown as CatalogDraft
-  applyCatalog(catalog, "test-key", [{ id }])
-  expect(models[0].variants).toEqual(efforts.map((effort) => ({
+  const { editor, modelsOf } = capture()
+  applyProviderCatalog(editor, "test-key", [{ id }])
+  const model = modelsOf().get(id)!
+  expect(model.variants).toEqual(efforts.map((effort) => ({
     id: effort, headers: {}, body: { reasoning_effort: effort },
   })))
 })

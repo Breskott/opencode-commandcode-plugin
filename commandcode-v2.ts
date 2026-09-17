@@ -1,4 +1,6 @@
-import { define, type CatalogDraft, type PluginContext } from "@opencode-ai/plugin/v2/promise"
+import { define } from "@opencode-ai/plugin/v2/promise"
+import type { Model as OpenCodeModel, Provider as OpenCodeProvider } from "@opencode/plugin"
+import type { ProviderDomain, ProviderEditor } from "@opencode/plugin/promise/provider"
 import { promises as fs } from "node:fs"
 import { homedir } from "node:os"
 import { dirname, join } from "node:path"
@@ -634,72 +636,56 @@ export async function fetchModels(
   return body.data as CommandCodeModel[]
 }
 
-export function applyCatalog(
-  catalog: CatalogDraft,
+export function applyProviderCatalog(
+  editor: ProviderEditor,
   apiKey: string,
   models: readonly CommandCodeModel[],
 ): void {
+  const providerID = PROVIDER_ID as OpenCodeProvider.ID
   const settings = { baseURL: BASE_URL, apiKey }
-  const api = { type: "aisdk" as const, package: AISDK_PACKAGE, settings }
-
-  catalog.provider.update(PROVIDER_ID, (provider) => {
-    provider.name = PROVIDER_NAME
-    // O ModelResolver do opencode2 le `package` e `settings` no NIVEL DO TOPO
-    // do descritor do modelo (`p.package` / `p.settings`), nao dentro de `api`.
-    // Se so preenchermos `api`, o `package` chega vazio no resolver e a sessao
-    // morre com UnsupportedPackageError sem responder. Por isso setamos os dois:
-    // top-level (que o resolver le) + `api` (shape tipado, herdado pelos modelos).
-    const p = provider as unknown as Record<string, unknown>
-    p.package = AISDK_PACKAGE
-    p.settings = settings
-    provider.api = api
-    provider.request = { headers: {}, body: {} }
-  })
-
-  for (const source of models) {
-    catalog.model.update(PROVIDER_ID, source.id, (model) => {
-      model.name = displayName(source)
-      const m = model as unknown as Record<string, unknown>
-      m.package = AISDK_PACKAGE
-      m.settings = settings
-      model.api = { id: source.id, ...api }
-      model.limit = {
-        // Context vem do /models (que manda para todos). O default so cobre
-        // modelo vindo do fallback offline ou mudanca de shape da API.
-        // `||` em vez de `??`: context_length 0 nao e valido e cairia num
-        // limite zerado em vez do default.
-        context: source.context_length || DEFAULT_CONTEXT_TOKENS,
-        // A API nao expoe max output: fica o mapa curto + default.
-        output: model.limit?.output ?? MAX_OUTPUT[source.id] ?? DEFAULT_OUTPUT_TOKENS,
-      }
-      // "o aceite de arquivos" + "imagens": no v2 nao ha flag `attachment`; o
-      // anexo de imagem e liberado quando `capabilities.input` inclui "image".
-      model.capabilities = {
+  const info: OpenCodeProvider.Info = {
+    id: providerID,
+    name: PROVIDER_NAME,
+    activation: "auto",
+    package: AISDK_PACKAGE,
+    settings,
+    headers: {},
+    body: {},
+  }
+  const providerModels: OpenCodeModel.Info[] = models.map((source) => {
+    const id = source.id as OpenCodeModel.ID
+    return {
+      id,
+      modelID: id,
+      providerID,
+      name: displayName(source),
+      package: AISDK_PACKAGE,
+      settings,
+      capabilities: {
         tools: supportsTools(source),
         input: inputModalities(source),
         output: ["text"],
-      }
-      // "o valor do uso": cost virou array (ModelCost[]) no v2.
-      model.cost = costOf(source)
-      // "o nivel": catalogo remoto > REASONING_EFFORTS > fallback. Modelo sem
-      // efforts conhecidos fica SEM variant (o modelo decide), como no CLI.
-      //
-      // No v2 `variant.body` vira OVERLAY CRU no JSON da requisicao
-      // (route/transport/http.js: bodyWithOverlay). A API da Command Code so
-      // valida/le `reasoning_effort` (snake_case) — o CLI oficial tambem manda
-      // snake. CamelCase (`reasoningEffort`) e descartado em silencio, entao
-      // snake aqui e o que faz o effort selecionado realmente valer.
-      model.variants = effortsOf(source).map((effort) => ({
-        id: effort,
+      },
+      variants: effortsOf(source).map((effort) => ({
+        id: effort as OpenCodeModel.VariantID,
         headers: {},
         body: { reasoning_effort: effort },
-      }))
-      // Modelos criados via update podem nascer desabilitados/inativos no
-      // catalogo; garante que aparecam (mesmo padrao do codex-everywhere).
-      if (m.enabled === undefined) m.enabled = true
-      if (m.status === undefined) m.status = "active"
-    })
-  }
+      })),
+      time: { released: 0 },
+      cost: costOf(source) as OpenCodeModel.Cost[],
+      status: "active",
+      enabled: true,
+      limit: {
+        context: source.context_length || DEFAULT_CONTEXT_TOKENS,
+        output: MAX_OUTPUT[source.id] ?? DEFAULT_OUTPUT_TOKENS,
+      },
+    }
+  })
+  editor.add({ info, models: providerModels })
+}
+
+type CompatiblePluginContext = {
+  readonly provider: Pick<ProviderDomain, "transform" | "reload">
 }
 
 export type RefreshScheduler = (callback: () => Promise<void>, delayMs: number) => unknown
@@ -709,9 +695,9 @@ export type RefreshScheduler = (callback: () => Promise<void>, delayMs: number) 
 // mudanca de assinatura e preserva a ultima lista boa em falha de refresh.
 // Mesmo contrato do codex-everywhere: cada setup tem sua geracao e seu timer.
 export async function registerDynamicModelCatalog<Model>(options: {
-  ctx: PluginContext
+  ctx: CompatiblePluginContext
   load: () => Promise<Model[]>
-  apply: (catalog: CatalogDraft, models: readonly Model[]) => void
+  applyProvider: (provider: ProviderEditor, models: readonly Model[]) => void
   signature: (models: readonly Model[]) => string
   refreshMs: number
   schedule?: RefreshScheduler
@@ -730,8 +716,8 @@ export async function registerDynamicModelCatalog<Model>(options: {
   let signature = options.signature(models)
   let generation = 0
   let appliedGeneration = -1
-  await options.ctx.catalog.transform((catalog) => {
-    options.apply(catalog, models)
+  await options.ctx.provider.transform((provider) => {
+    options.applyProvider(provider, models)
     appliedGeneration = generation
   })
   if (initialLoaded) options.onApplied?.(models)
@@ -746,7 +732,7 @@ export async function registerDynamicModelCatalog<Model>(options: {
       models = next
       const targetGeneration = ++generation
       for (let attempt = 0; appliedGeneration < targetGeneration && attempt < 2; attempt++) {
-        await options.ctx.catalog.reload()
+        await options.ctx.provider.reload()
       }
       if (appliedGeneration < targetGeneration) {
         options.onStale?.()
@@ -783,7 +769,7 @@ const EMPTY_REMOTE: RemoteCatalog = { fetchedAt: 0, catalog: {}, caps: {} }
 // catalogo remoto usa o fetch global — com mock (testes) ele e pulado e vale
 // o snapshot estatico.
 export async function setupCommandCode(
-  ctx: PluginContext,
+  ctx: CompatiblePluginContext,
   apiKey: string,
   fetcher: Fetcher = fetch,
   schedule?: RefreshScheduler,
@@ -798,7 +784,7 @@ export async function setupCommandCode(
       lastRemote = remote
       return mergeRemoteModels(apiModels, remote)
     },
-    apply: (catalog, models) => applyCatalog(catalog, apiKey, models),
+    applyProvider: (provider, models) => applyProviderCatalog(provider, apiKey, models),
     signature: signatureOf,
     refreshMs: REFRESH_MS,
     schedule,
