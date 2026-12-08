@@ -108,7 +108,7 @@ describe("applyProviderCatalog", () => {
       id: "commandcode",
       name: "Command Code",
       activation: "auto",
-      package: "aisdk:@ai-sdk/openai-compatible@2.0.75",
+      package: "@opencode/ai/providers/openai-compatible",
       settings,
       headers: {},
       body: {},
@@ -129,7 +129,7 @@ describe("applyProviderCatalog", () => {
     })
     expect(models.get("gpt-5.4")).toMatchObject({
       name: "GPT 5.4",
-      package: "aisdk:@ai-sdk/openai-compatible@2.0.75",
+      package: "@opencode/ai/providers/openai-compatible",
       settings,
       limit: { context: 200_000, output: 32_000 },
       // "aceite de arquivos" + "imagens": gpt-5.4 tem visao no snapshot.
@@ -239,6 +239,15 @@ test.each([
   applyProviderCatalog(editor, "test-key", [{ id }])
   const model = modelsOf().get(id)!
   expect(model.variants).toEqual(efforts.map((effort) => ({
-    id: effort, headers: {}, body: { reasoning_effort: effort },
+    id: effort,
+    headers: {},
+    body: id.startsWith("claude-") ? { output_config: { effort } } : { reasoning_effort: effort },
   })))
+})
+
+test("routes claude-* to the native Anthropic Messages provider and the rest to chat completions", () => {
+  const { editor, modelsOf } = capture()
+  applyProviderCatalog(editor, "test-key", [{ id: "claude-haiku-5-5" }, { id: "gpt-6-astra" }])
+  expect(modelsOf().get("claude-haiku-5-5")!.package).toBe("@opencode/ai/providers/anthropic")
+  expect(modelsOf().get("gpt-6-astra")!.package).toBe("@opencode/ai/providers/openai-compatible")
 })

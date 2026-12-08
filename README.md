@@ -138,16 +138,16 @@ If you install through the git package you don't pick a file — `server.ts` dis
 | **How the provider is registered** | `config.provider[id] = {...}` directly via the `config` hook | `ctx.catalog.transform(catalog => ...)` |
 | **How models reload** | Discovery runs inside `config` (5-minute in-memory cache) | Discovery runs in background + `catalog.reload()` when the enriched model list changes |
 | **Catalog resolution** | Live: `models.md` from the `command-code` npm package + capabilities from `commandcode.ai/models`, cached on disk for 6 hours | Same |
-| **AI SDK package field** | `npm: "@ai-sdk/openai-compatible"` | `package: "aisdk:@ai-sdk/openai-compatible"` (with the `aisdk:` prefix, set both at provider level and at each model level) |
+| **Provider package field** | `npm: "@ai-sdk/openai-compatible"` (AI SDK) | Native opencode providers, no npm install: `package: "@opencode/ai/providers/openai-compatible"` (Chat Completions) on the provider and on each model, except `claude-*` models, which use `"@opencode/ai/providers/anthropic"` (Messages API). `settings` carries `provider: "commandcode"` |
 | **Attachment block** | `attachment: true` + `modalities: { input: ["text","image"] }` | `capabilities: { tools, input: ["text","image"], output: ["text"] }` (no `attachment` flag) |
 | **`cost` shape** | Object `{ input, output, cache_read, cache_write }` | `ModelCost[]` array of `{ input, output, cache: { read, write } }` |
-| **`variants` (reasoning)** | Named object `{ low: { reasoningEffort: "low" }, ... }` | Array `{ id, headers: {}, body: { reasoning_effort } }[]` |
+| **`variants` (reasoning)** | Named object `{ low: { reasoningEffort: "low" }, ... }` | Array `{ id, headers: {}, body }[]` — `body: { reasoning_effort }`, or `body: { output_config: { effort } }` for `claude-*` |
 | **`limit.context`** | `model.context_length` from `/models`, falls back to `DEFAULT_CONTEXT_TOKENS` (200k) | Same |
 | **`limit.output`** | `MAX_OUTPUT[id]` (small map) → `DEFAULT_OUTPUT_TOKENS` (32k) | Same |
 | **Blocking API?** | Yes (await inside `config`) | No (transform is sync; discovery runs in background with a 5-minute interval) |
 | **Fallback when `/models` fails** | `FALLBACK_MODELS` = `Object.keys(CATALOG)` (ids only, no context_length). Catalog failure chain: stale disk cache → embedded `CATALOG` snapshot | `discovered` stays empty; the provider registers but no model is listed until the next successful refresh. Catalog failure chain is the same as v1 |
 
-**TL;DR:** v2 swaps how the provider is declared (uses opencode2's official `catalog` with the `aisdk:` prefix), turns `cost` into an array, drops the `attachment` flag (replaced by `capabilities.input`), and moves discovery off the boot path so the OpenCode startup never blocks on the Command Code API. The data sources (`/models` for ids and context; live npm `models.md` + `commandcode.ai/models` for efforts / cost / vision, with `CATALOG` as offline fallback) are the same in both.
+**TL;DR:** v2 swaps how the provider is declared (uses opencode2's official `catalog` with the native providers built into opencode since 2.0.5 — `openai-compatible` for most models, `anthropic` for `claude-*`), turns `cost` into an array, drops the `attachment` flag (replaced by `capabilities.input`), and moves discovery off the boot path so the OpenCode startup never blocks on the Command Code API. The data sources (`/models` for ids and context; live npm `models.md` + `commandcode.ai/models` for efforts / cost / vision, with `CATALOG` as offline fallback) are the same in both.
 
 ---
 
@@ -187,7 +187,9 @@ Models that fall to tier 4 enter with conservative defaults (text-only, `$0.00` 
 "meta/muse-spark-1.3-contributor": { efforts: ["low", "medium", "high", "xhigh", "max"] },
 ```
 
-**Sending the effort correctly.** The wire field is `reasoning_effort` (snake_case) — it is what the API validates and what the official Command Code CLI sends; camelCase `reasoningEffort` is silently ignored by the gateway. v1 reaches the snake field through the AI SDK: the variant value stays `{ reasoningEffort }` (camelCase), opencode 1.x forwards it as providerOptions, and `@ai-sdk/openai-compatible` translates it to `reasoning_effort`. v2 sends `variant.body` as a raw request-body overlay, so it must use the snake key directly: `body: { reasoning_effort }`.
+**Sending the effort correctly.** The wire field is `reasoning_effort` (snake_case) — it is what the API validates and what the official Command Code CLI sends; camelCase `reasoningEffort` is silently ignored by the gateway. v1 reaches the snake field through the AI SDK: the variant value stays `{ reasoningEffort }` (camelCase), opencode 1.x forwards it as providerOptions, and `@ai-sdk/openai-compatible` translates it to `reasoning_effort`. v2 sends `variant.body` as a raw request-body overlay, so it must use the snake key directly: `body: { reasoning_effort }`. The exception is `claude-*`: the Command Code API rejects Claude on `/chat/completions` ("must be called via /provider/v1/messages (Anthropic Messages shape)"), so v2 routes those models to opencode's native Anthropic provider, which calls `{baseURL}/messages` with the same key, and their variants send `body: { output_config: { effort } }` (the Messages API field).
+
+**Why native providers in v2.** Earlier v2 versions used the AI SDK path (`aisdk:@ai-sdk/openai-compatible`) pinned to an exact version: unpinned, opencode installed the latest `@ai-sdk/provider` major, which serialized image/file attachments as `null` and the gateway answered "Invalid input". The native providers ship inside opencode since 2.0.5, so nothing is installed from npm at runtime, there is no AI SDK version to pin, and opencode builds the prompt (text, images, files, tools, reasoning) itself. Validated on OpenCode 2.4.5.
 
 ---
 

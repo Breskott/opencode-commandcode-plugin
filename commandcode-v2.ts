@@ -10,20 +10,29 @@ declare const process: { env: Record<string, string | undefined> }
 const PROVIDER_ID = "commandcode"
 const PROVIDER_NAME = "Command Code"
 const BASE_URL = "https://api.commandcode.ai/provider/v1"
-// Pacote AI SDK para endpoints compativeis com OpenAI.
-// O provider e os modelos precisam declarar `type: "aisdk"` com este `package`.
-// O ModelResolver do opencode2 valida o package com `isAISDK()`, que exige o
-// prefixo literal "aisdk:" (`package.startsWith("aisdk:")`). Sem o prefixo ele
-// lanca `UnsupportedPackageError` e a sessao "trava" sem responder — mesmo
-// sintoma de usar `type: "native"`, que aponta para um provider nativo
-// inexistente chamado "commandcode".
-// Versao FIXADA na linha do @ai-sdk/provider v3 (3.0.x) — mesmo major que o
-// opencode 2.0.5 usa para montar o prompt. Sem o pin, o opencode instala @latest
-// (provider v4), cujo conversor nao reconhece a parte de imagem/arquivo do prompt
-// v3 e a serializa como `null` -> o gateway responde "Invalid input" em qualquer
-// chat com anexo. Texto nao muda de formato, por isso so o anexo quebrava.
-// Reavaliar quando o opencode subir o major do @ai-sdk/provider.
-const AISDK_PACKAGE = "aisdk:@ai-sdk/openai-compatible@2.0.75"
+// Provider NATIVO do opencode2 para endpoints compativeis com OpenAI
+// (/v1/chat/completions). Embutido no binario desde o 2.0.5: nao instala nada
+// do npm, nao passa pela camada do AI SDK e o prompt (texto, imagem, arquivo,
+// tools, reasoning) e montado pelo proprio opencode — some o problema de versao
+// do @ai-sdk/provider que obrigava o pin "aisdk:...@2.0.75".
+// `provider` em settings faz o modelo se reportar como "commandcode".
+export const PROVIDER_PACKAGE = "@opencode/ai/providers/openai-compatible"
+// A API da Command Code recusa Claude no /chat/completions ("must be called via
+// /provider/v1/messages (Anthropic Messages shape)"). Os modelos claude-* usam o
+// provider Anthropic NATIVO, que chama {baseURL}/messages com o mesmo apiKey.
+export const ANTHROPIC_PACKAGE = "@opencode/ai/providers/anthropic"
+
+export const isMessagesModel = (id: string): boolean => id.toLowerCase().startsWith("claude-")
+
+export function packageOf(id: string): string {
+  return isMessagesModel(id) ? ANTHROPIC_PACKAGE : PROVIDER_PACKAGE
+}
+
+// Messages API le o effort em `output_config.effort`; Chat Completions em
+// `reasoning_effort`. O body da variant e mesclado cru no request.
+export function effortBody(id: string, effort: string): Record<string, unknown> {
+  return isMessagesModel(id) ? { output_config: { effort } } : { reasoning_effort: effort }
+}
 const REFRESH_MS = 5 * 60 * 1000
 const REQUEST_TIMEOUT_MS = 15_000
 // Menor que o da API: catalogo remoto e enriquecimento, nao pode segurar o
@@ -648,12 +657,12 @@ export function applyProviderCatalog(
   models: readonly CommandCodeModel[],
 ): void {
   const providerID = PROVIDER_ID as OpenCodeProvider.ID
-  const settings = { baseURL: BASE_URL, apiKey }
+  const settings = { baseURL: BASE_URL, apiKey, provider: "commandcode" }
   const info: OpenCodeProvider.Info = {
     id: providerID,
     name: PROVIDER_NAME,
     activation: "auto",
-    package: AISDK_PACKAGE,
+    package: PROVIDER_PACKAGE,
     settings,
     headers: {},
     body: {},
@@ -665,7 +674,7 @@ export function applyProviderCatalog(
       modelID: id,
       providerID,
       name: displayName(source),
-      package: AISDK_PACKAGE,
+      package: packageOf(source.id),
       settings,
       capabilities: {
         tools: supportsTools(source),
@@ -675,7 +684,7 @@ export function applyProviderCatalog(
       variants: effortsOf(source).map((effort) => ({
         id: effort as OpenCodeModel.VariantID,
         headers: {},
-        body: { reasoning_effort: effort },
+        body: effortBody(source.id, effort),
       })),
       time: { released: 0 },
       cost: costOf(source) as OpenCodeModel.Cost[],
